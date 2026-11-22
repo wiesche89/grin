@@ -18,6 +18,7 @@
 //! Collect all nonce commitments before revealing points
 
 pub mod proof;
+pub mod signing;
 
 #[cfg(test)]
 mod tests;
