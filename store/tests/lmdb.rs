@@ -367,3 +367,95 @@ fn resize_batch_waits_for_open_read_iterator() -> Result<(), store::Error> {
 	clean_output_dir(test_dir);
 	Ok(())
 }
+
+#[test]
+fn large_map_batches() -> Result<(), store::Error> {
+	global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
+	let root = tempfile::tempdir().unwrap();
+	let path = root.path().to_str().unwrap();
+	let value = vec![42; 350_000];
+	{
+		let store =
+			Store::new_with_map_size(path, None, None, vec![], None, None, 64 * 1024 * 1024)?;
+		for index in 0..128u32 {
+			let mut batch = store.batch()?;
+			batch.put(None, &index.to_be_bytes(), &value)?;
+			batch.put(None, &(index + 128).to_be_bytes(), &value)?;
+			batch.commit()?;
+		}
+		let mut batch = store.batch()?;
+		batch.put(None, b"rolled-back", &value)?;
+		drop(batch);
+		assert!(!store.exists(None, b"rolled-back")?);
+	}
+	let store = Store::new_with_map_size(path, None, None, vec![], None, None, 64 * 1024 * 1024)?;
+	let mut count = 0;
+	for row in store.iter(None, |_, bytes| Ok(bytes == value))? {
+		assert!(row?);
+		count += 1;
+	}
+	assert_eq!(count, 256);
+	assert!(!store.exists(None, b"rolled-back")?);
+	Ok(())
+}
+
+#[test]
+fn map_size_bounds() -> Result<(), store::Error> {
+	global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
+	let root = tempfile::tempdir().unwrap();
+	let path = root.path().to_str().unwrap();
+	for (size, expected) in [
+		(usize::MAX, "LMDB map size overflow"),
+		(isize::MAX as usize, "LMDB map size too large"),
+	] {
+		assert!(matches!(
+			Store::new_with_map_size(path, None, None, vec![], None, None, size),
+			Err(store::Error::FileErr(message)) if message == expected
+		));
+	}
+	let store = Store::new_with_map_size(path, None, None, vec![], None, None, 2_000_001)?;
+	let mut batch = store.batch()?;
+	batch.put(None, b"larger-than-default", &vec![1; 1_100_000])?;
+	batch.commit()?;
+	assert!(store.exists(None, b"larger-than-default")?);
+	Ok(())
+}
+
+#[test]
+fn concurrent_open() {
+	let root = tempfile::tempdir().unwrap();
+	let path = root.path().to_str().unwrap();
+	let start = std::sync::Barrier::new(8);
+	thread::scope(|scope| {
+		for _ in 0..8 {
+			scope.spawn(|| {
+				global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
+				start.wait();
+				for _ in 0..24 {
+					let store =
+						Store::new_with_map_size(path, None, None, vec![], None, None, 16 << 20)
+							.unwrap();
+					assert!(store.batch().is_ok());
+				}
+			});
+		}
+	});
+}
+
+#[test]
+fn iterator_outlives_store() -> Result<(), store::Error> {
+	global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
+	let root = tempfile::tempdir().unwrap();
+	let path = root.path().to_str().unwrap();
+	let store = Store::new(path, None, None, vec![], None, None)?;
+	let mut batch = store.batch()?;
+	batch.put(None, b"k", b"v")?;
+	batch.commit()?;
+	let mut iter = store.iter(None, |k, v| Ok((k.to_vec(), v.to_vec())))?;
+	drop(store);
+	assert_eq!(iter.next().unwrap()?, (b"k".to_vec(), b"v".to_vec()));
+	drop(iter);
+	let reopened = Store::new(path, None, None, vec![], None, None)?;
+	assert!(reopened.exists(None, b"k")?);
+	Ok(())
+}

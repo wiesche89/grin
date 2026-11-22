@@ -17,7 +17,7 @@
 use heed::types::Bytes;
 use heed::{Database, Env, EnvOpenOptions, RoTxn, RwTxn, WithoutTls};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{hash_map::Entry, HashMap};
 use std::marker::PhantomData;
 use std::path::Path;
 use std::rc::Rc;
@@ -108,7 +108,7 @@ struct EnvState {
 	open_txs_count: AtomicU32,
 	resizing: AtomicBool,
 	resize_checking: AtomicBool,
-	stores_count: AtomicU32,
+	stores_count: usize,
 }
 
 /// LMDB-backed store facilitating data access and serialization. All writes
@@ -116,41 +116,23 @@ struct EnvState {
 pub struct Store {
 	env: Env<WithoutTls>,
 	env_path: String,
+	registration: Arc<Registration>,
 	pre_dbs: Arc<HashMap<u8, Database<Bytes, Bytes>>>,
 	def_db: Database<Bytes, Bytes>,
 	version: ProtocolVersion,
 	alloc_chunk_size: usize,
 }
 
-impl Drop for Store {
+// Drop after the environment handles
+struct Registration(String);
+
+impl Drop for Registration {
 	fn drop(&mut self) {
-		{
-			let mut w_map = ENV_MAP.get().unwrap().write();
-			let stores_count = w_map
-				.get(&self.env_path)
-				.unwrap()
-				.stores_count
-				.load(Ordering::Relaxed);
-			w_map
-				.get_mut(&self.env_path)
-				.unwrap()
-				.stores_count
-				.store(stores_count - 1, Ordering::Relaxed);
-		}
-		let no_stores = {
-			ENV_MAP
-				.get()
-				.unwrap()
-				.read()
-				.get(&self.env_path)
-				.unwrap()
-				.stores_count
-				.load(Ordering::Relaxed)
-				== 0
-		};
-		if no_stores {
-			let mut w_map = ENV_MAP.get().unwrap().write();
-			w_map.remove(&self.env_path);
+		let mut map = ENV_MAP.get().unwrap().write();
+		let state = map.get_mut(&self.0).unwrap();
+		state.stores_count -= 1;
+		if state.stores_count == 0 {
+			map.remove(&self.0);
 		}
 	}
 }
@@ -170,6 +152,27 @@ impl Store {
 		max_readers: Option<u32>,
 		db_migration_prog_tx: Option<mpsc::Sender<i8>>,
 	) -> Result<Store, Error> {
+		Self::new_with_map_size(
+			root_path,
+			env_name,
+			db_name,
+			prefixes,
+			max_readers,
+			db_migration_prog_tx,
+			0,
+		)
+	}
+
+	/// Use the minimum map size as the resize chunk
+	pub fn new_with_map_size(
+		root_path: &str,
+		env_name: Option<&str>,
+		db_name: Option<&str>,
+		prefixes: Vec<u8>,
+		max_readers: Option<u32>,
+		db_migration_prog_tx: Option<mpsc::Sender<i8>>,
+		min_map_size: usize,
+	) -> Result<Store, Error> {
 		let full_path = Path::new(root_path)
 			.join(DEFAULT_MULTI_DB_ENV_NAME)
 			.to_str()
@@ -186,52 +189,57 @@ impl Store {
 			true => ALLOC_CHUNK_SIZE_DEFAULT,
 			false => ALLOC_CHUNK_SIZE_DEFAULT_TEST,
 		};
+		let alloc_chunk_size = min_map_size
+			.max(alloc_chunk_size)
+			.checked_add(alloc_chunk_size - 1)
+			.map(|size| size / alloc_chunk_size * alloc_chunk_size)
+			.ok_or_else(|| Error::FileErr("LMDB map size overflow".into()))?;
+		if alloc_chunk_size > isize::MAX as usize {
+			return Err(Error::FileErr("LMDB map size too large".into()));
+		}
 
 		// Environment setup.
 		let env_map = ENV_MAP.get_or_init(|| RwLock::new(HashMap::new()));
-		let has_env = {
-			let r_env_map = env_map.read();
-			r_env_map.contains_key(&full_path)
-		};
-		if !has_env {
-			let env = unsafe {
-				let mut options = EnvOpenOptions::new().read_txn_without_tls();
-				let mut env_options = options.max_dbs(24);
-				if let Some(max_readers) = max_readers {
-					env_options = env_options.max_readers(max_readers);
+		let registration = {
+			let mut map = env_map.write();
+			let state = match map.entry(full_path.clone()) {
+				Entry::Occupied(entry) => entry.into_mut(),
+				Entry::Vacant(entry) => {
+					let env = unsafe {
+						let mut options = EnvOpenOptions::new().read_txn_without_tls();
+						options.max_dbs(24);
+						if let Some(max_readers) = max_readers {
+							options.max_readers(max_readers);
+						}
+						let env = options.open(&full_path)?;
+						if min_map_size > 0 && env.info().map_size < alloc_chunk_size {
+							env.resize(alloc_chunk_size)?;
+						}
+						env
+					};
+					debug!("DB Mapsize is {}", env.info().map_size);
+					entry.insert(EnvState {
+						env,
+						open_txs_count: AtomicU32::new(0),
+						resizing: AtomicBool::new(false),
+						resize_checking: AtomicBool::new(false),
+						stores_count: 0,
+					})
 				}
-				env_options.open(&full_path)?
 			};
-			debug!("DB Mapsize is {}", env.info().map_size);
-			let mut w_env_map = env_map.write();
-			w_env_map.insert(
-				full_path.clone(),
-				EnvState {
-					env,
-					open_txs_count: AtomicU32::new(0),
-					resizing: AtomicBool::new(false),
-					resize_checking: AtomicBool::new(false),
-					stores_count: AtomicU32::new(1),
-				},
-			);
-		} else {
-			let mut w_env_map = env_map.write();
-			let stores_count = w_env_map
-				.get(&full_path)
-				.unwrap()
-				.stores_count
-				.load(Ordering::Relaxed);
-			w_env_map
-				.get_mut(&full_path)
-				.unwrap()
-				.stores_count
-				.store(stores_count + 1, Ordering::Relaxed);
-		}
+			if min_map_size > 0 && state.env.info().map_size < alloc_chunk_size {
+				return Err(Error::FileErr(
+					"LMDB map size below requested minimum".into(),
+				));
+			}
+			state.stores_count += 1;
+			Arc::new(Registration(full_path.clone()))
+		};
 
 		// Database setup.
 		let s = {
-			let r_env_map = env_map.read();
-			let env = r_env_map.get(&full_path).unwrap().env.clone();
+			let _tx = registration.enter_tx();
+			let env = env_map.read().get(&full_path).unwrap().env.clone();
 			let mut write = env.write_txn()?;
 			let def_name = db_name.unwrap_or(DEFAULT_ENV_NAME);
 			let def_db = env.create_database(&mut write, Some(def_name))?;
@@ -243,8 +251,9 @@ impl Store {
 			write.commit()?;
 
 			Store {
-				env: env.clone(),
+				env,
 				env_path: full_path.clone(),
+				registration,
 				pre_dbs: Arc::new(dbs_map),
 				def_db,
 				version: DEFAULT_DB_VERSION,
@@ -456,6 +465,7 @@ impl Store {
 		// transaction waiting all open transactions to be closed.
 		if self.open_txs_count() != 0 {
 			debug!("Waiting txs to be closed before DB {} resize", env_path);
+			let registration = self.registration.clone();
 			thread::spawn(move || {
 				loop {
 					let txs_count = ENV_MAP
@@ -484,6 +494,9 @@ impl Store {
 				let env_state = w_env_map.get_mut(&env_path).unwrap();
 				env_state.resizing.store(false, Ordering::Release);
 				env_state.resize_checking.store(false, Ordering::Release);
+				drop(w_env_map);
+				drop(env);
+				drop(registration);
 			});
 		} else {
 			debug!("Start immediate resizing DB {}", env_path);
@@ -634,22 +647,25 @@ impl Store {
 
 	/// Increment the open-tx counter, blocking during resize unless this thread already holds a tx.
 	fn enter_tx(&self) -> TxCounter {
+		self.registration.enter_tx()
+	}
+}
+
+impl Registration {
+	fn enter_tx(self: &Arc<Self>) -> TxCounter {
 		loop {
 			let mut map = ENV_MAP.get().unwrap().write();
-			let state = map.get_mut(&self.env_path).unwrap();
-			let nested_tx = THREAD_TX_COUNTS.with(|txs| {
-				txs.borrow()
-					.get(&self.env_path)
-					.is_some_and(|count| *count > 0)
-			});
+			let state = map.get_mut(&self.0).unwrap();
+			let nested_tx = THREAD_TX_COUNTS
+				.with(|txs| txs.borrow().get(&self.0).is_some_and(|count| *count > 0));
 			if !state.resizing.load(Ordering::Acquire) || nested_tx {
 				state.open_txs_count.fetch_add(1, Ordering::Relaxed);
 				THREAD_TX_COUNTS.with(|txs| {
 					let mut txs = txs.borrow_mut();
-					*txs.entry(self.env_path.clone()).or_insert(0) += 1;
+					*txs.entry(self.0.clone()).or_insert(0) += 1;
 				});
 				return TxCounter {
-					env_path: self.env_path.clone(),
+					registration: self.clone(),
 					_not_send: PhantomData,
 				};
 			}
@@ -661,7 +677,7 @@ impl Store {
 
 /// Environment transactions counter, allows to decrement value on drop.
 pub struct TxCounter {
-	env_path: String,
+	registration: Arc<Registration>,
 	_not_send: PhantomData<Rc<()>>,
 }
 
@@ -669,15 +685,15 @@ impl Drop for TxCounter {
 	fn drop(&mut self) {
 		THREAD_TX_COUNTS.with(|txs| {
 			let mut txs = txs.borrow_mut();
-			if let Some(count) = txs.get_mut(&self.env_path) {
+			if let Some(count) = txs.get_mut(&self.registration.0) {
 				*count -= 1;
 				if *count == 0 {
-					txs.remove(&self.env_path);
+					txs.remove(&self.registration.0);
 				}
 			}
 		});
 		let mut w_env_map = ENV_MAP.get().unwrap().write();
-		let env_state = w_env_map.get_mut(&self.env_path).unwrap();
+		let env_state = w_env_map.get_mut(&self.registration.0).unwrap();
 		let open_txs_count = env_state.open_txs_count.load(Ordering::Relaxed);
 		env_state
 			.open_txs_count
@@ -1008,4 +1024,59 @@ pub fn needs_resize(env: &Env<WithoutTls>, alloc_chunk_size: usize) -> (bool, us
 	}
 
 	(resize, new_size)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn opens_with_minimum_map() {
+		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
+		let root = tempfile::tempdir().unwrap();
+		let path = root.path().to_str().unwrap();
+		let first =
+			Store::new_with_map_size(path, None, None, vec![], None, None, 64 * 1024 * 1024)
+				.unwrap();
+		let second = Store::new(path, None, None, vec![], None, None).unwrap();
+		assert!(first.env.info().map_size >= 64 * 1024 * 1024);
+		assert!(second.env.info().map_size >= 64 * 1024 * 1024);
+		let size = first.env.info().map_size;
+		drop(second);
+		drop(first);
+		let reopened =
+			Store::new_with_map_size(path, None, None, vec![], None, None, 32 * 1024 * 1024)
+				.unwrap();
+		assert_eq!(reopened.env.info().map_size, size);
+	}
+
+	#[test]
+	fn minimum_map_requires_reopen() {
+		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
+		let root = tempfile::tempdir().unwrap();
+		let path = root.path().to_str().unwrap();
+		let first = Store::new(path, None, None, vec![], None, None).unwrap();
+		assert!(Store::new_with_map_size(
+			path,
+			None,
+			Some("other"),
+			vec![],
+			None,
+			None,
+			64 * 1024 * 1024
+		)
+		.is_err());
+		let read = first.env.read_txn().unwrap();
+		assert!(first
+			.env
+			.open_database::<Bytes, Bytes>(&read, Some("other"))
+			.unwrap()
+			.is_none());
+		drop(read);
+		drop(first);
+		let second =
+			Store::new_with_map_size(path, None, None, vec![], None, None, 64 * 1024 * 1024)
+				.unwrap();
+		assert!(second.env.info().map_size >= 64 * 1024 * 1024);
+	}
 }
