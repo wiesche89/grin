@@ -50,4 +50,7 @@ pub enum Error {
 	/// Other error
 	#[error("Other Error")]
 	Other(String),
+	/// Index of an invalid proof share
+	#[error("Invalid proof share {0}")]
+	InvalidProofShare(usize),
 }

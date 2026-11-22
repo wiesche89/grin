@@ -24,6 +24,15 @@ use util::secp::pedersen::{Commitment, ProofMessage, RangeProof};
 use util::secp::{self, Secp256k1};
 use zeroize::Zeroize;
 
+/// Encode a standard wallet rewind message
+pub fn standard_message(id: &Identifier, switch: SwitchCommitmentType) -> ProofMessage {
+	let mut msg = [0; 20];
+	msg[2] = switch as u8;
+	let id_bytes = id.to_bytes();
+	msg[3..20].clone_from_slice(&id_bytes[..17]);
+	ProofMessage::from_bytes(&msg)
+}
+
 /// Create a bulletproof
 pub fn create<K, B>(
 	k: &K,
@@ -192,11 +201,7 @@ where
 		id: &Identifier,
 		switch: SwitchCommitmentType,
 	) -> Result<ProofMessage, Error> {
-		let mut msg = [0; 20];
-		msg[2] = switch as u8;
-		let id_bytes = id.to_bytes();
-		msg[3..20].clone_from_slice(&id_bytes[..17]);
-		Ok(ProofMessage::from_bytes(&msg))
+		Ok(standard_message(id, switch))
 	}
 
 	fn check_output(
