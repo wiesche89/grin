@@ -70,7 +70,7 @@ where
 	) -> (u64, Vec<T::E>) {
 		let mut return_vec = vec![];
 		let size = match max_pmmr_pos1 {
-			Some(p) => p,
+			Some(p) => p.min(self.size),
 			None => self.size,
 		};
 		let mut pmmr_index = pmmr_index1.saturating_sub(1);

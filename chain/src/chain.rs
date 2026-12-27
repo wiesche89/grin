@@ -1408,7 +1408,7 @@ impl Chain {
 	) -> Result<(u64, u64, Vec<Output>), Error> {
 		let txhashset = self.txhashset.read();
 		let last_index = match max_pmmr_index {
-			Some(i) => i,
+			Some(i) => i.min(txhashset.output_mmr_size()),
 			None => txhashset.output_mmr_size(),
 		};
 		let outputs = txhashset.outputs_by_pmmr_index(start_index, max_count, max_pmmr_index);

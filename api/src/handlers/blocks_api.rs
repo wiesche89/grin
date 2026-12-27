@@ -124,13 +124,18 @@ impl BlockHandler {
 		&self,
 		mut start_height: u64,
 		end_height: u64,
-		mut max: u64,
+		max: u64,
 		include_proof: Option<bool>,
 	) -> Result<BlockListing, Error> {
-		// set a limit here
-		if max > BLOCK_TRANSFER_LIMIT {
-			max = BLOCK_TRANSFER_LIMIT;
+		let mut result_set = BlockListing {
+			last_retrieved_height: 0,
+			blocks: vec![],
+		};
+		if max == 0 {
+			return Ok(result_set);
 		}
+		let max = max.min(BLOCK_TRANSFER_LIMIT);
+		let end_height = end_height.min(w(&self.chain)?.head()?.height);
 		let tail_height = self.get_tail_height()?;
 		let orig_start_height = start_height;
 
@@ -144,10 +149,6 @@ impl BlockHandler {
 			start_height = 0;
 		}
 
-		let mut result_set = BlockListing {
-			last_retrieved_height: 0,
-			blocks: vec![],
-		};
 		let mut block_count = 0;
 		for h in start_height..=end_height {
 			result_set.last_retrieved_height = h;
@@ -300,4 +301,37 @@ impl Handler for BlockHandler {
 		}
 		result_to_response(self.get_block(&h, include_proof, include_merkle_proof))
 	}
+}
+
+#[test]
+fn zero_blocks() {
+	let handler = BlockHandler { chain: Weak::new() };
+	let res = handler.get_blocks(1, 10, 0, None).unwrap();
+	assert!(res.blocks.is_empty());
+	assert_eq!(res.last_retrieved_height, 0);
+}
+
+#[test]
+fn blocks_past_head() {
+	use crate::core::{genesis, global, pow};
+	use std::sync::Arc;
+
+	global::set_local_chain_type(global::ChainTypes::Testnet);
+	let dir = std::env::temp_dir().join(format!("grin_blocks_{}", std::process::id()));
+	std::fs::create_dir(&dir).unwrap();
+	let root = dir.to_str().unwrap().to_owned();
+	let adapter = Arc::new(chain::types::NoopAdapter {});
+	let genesis = genesis::genesis_test();
+	let chain = chain::Chain::init(root, adapter, genesis, pow::verify_size, false, None).unwrap();
+	let store = chain.store();
+	let mut batch = store.batch().unwrap();
+	batch.save_body_tail(&chain.head().unwrap()).unwrap();
+	batch.commit().unwrap();
+
+	let node = Arc::new(chain);
+	let chain = Arc::downgrade(&node);
+	let res = BlockHandler { chain }.get_blocks(0, 1, 2, None).unwrap();
+	drop((store, node));
+	std::fs::remove_dir_all(dir).unwrap();
+	assert_eq!((res.blocks.len(), res.last_retrieved_height), (1, 0));
 }

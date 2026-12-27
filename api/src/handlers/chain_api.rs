@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::blocks_api::BLOCK_TRANSFER_LIMIT;
 use super::utils::{get_output, get_output_v2, w};
 use crate::chain;
 use crate::core::core::hash::{Hash, Hashed};
@@ -141,6 +142,11 @@ impl OutputHandler {
 	) -> Result<Vec<OutputPrintable>, Error> {
 		let mut outputs: Vec<OutputPrintable> = vec![];
 		if let Some(commits) = commits {
+			if commits.len() > 1000 {
+				return Err(Error::Argument(
+					"too many commits requested (max 1000)".to_owned(),
+				));
+			}
 			// First check the commits length
 			for commit in &commits {
 				if commit.len() != 66 {
@@ -171,17 +177,13 @@ impl OutputHandler {
 				};
 			}
 		}
-		// cannot chain to let Some() for now  see https://github.com/rust-lang/rust/issues/53667
-		if let Some(start_height) = start_height {
-			if let Some(end_height) = end_height {
-				let block_output_batch = self.outputs_block_batch_v2(
-					start_height,
-					end_height,
-					include_proof.unwrap_or(false),
-					include_merkle_proof.unwrap_or(false),
-				)?;
-				outputs = [&outputs[..], &block_output_batch[..]].concat();
-			}
+		if let (Some(start), Some(end)) = (start_height, end_height) {
+			outputs.extend(self.outputs_block_batch_v2(
+				start,
+				end,
+				include_proof.unwrap_or(false),
+				include_merkle_proof.unwrap_or(false),
+			)?);
 		}
 		Ok(outputs)
 	}
@@ -364,22 +366,32 @@ impl OutputHandler {
 			start_height, end_height, include_rproof, include_merkle_proof,
 		);
 
+		let range = output_range(start_height, end_height, w(&self.chain)?.head()?.height)?;
 		let mut return_vec: Vec<OutputPrintable> = vec![];
-		for i in (start_height..=end_height).rev() {
+		for i in range.rev() {
 			if let Ok(res) = self.outputs_at_height_v2(
 				i,
 				commitments.clone(),
 				include_rproof,
 				include_merkle_proof,
 			) {
-				if !res.is_empty() {
-					return_vec = [&return_vec[..], &res[..]].concat();
-				}
+				return_vec.extend(res);
 			}
 		}
 
 		Ok(return_vec)
 	}
+}
+
+fn output_range(start: u64, end: u64, head: u64) -> Result<std::ops::RangeInclusive<u64>, Error> {
+	let end = end.min(head);
+	if end.saturating_sub(start) >= BLOCK_TRANSFER_LIMIT {
+		return Err(Error::Argument(format!(
+			"Block range exceeds limit of {} blocks",
+			BLOCK_TRANSFER_LIMIT
+		)));
+	}
+	Ok(start..=end)
 }
 
 impl Handler for OutputHandler {
@@ -484,4 +496,19 @@ impl Handler for KernelHandler {
 	fn get(&self, req: Request<Incoming>) -> ResponseFuture {
 		result_to_response(self.get_kernel(req))
 	}
+}
+
+#[test]
+fn output_heights() {
+	assert_eq!(output_range(1, 1001, 1000).unwrap(), 1..=1000);
+	assert!(output_range(1, 1001, 1001).is_err());
+	assert!(output_range(2, 3, 1).unwrap().is_empty());
+}
+
+#[test]
+fn output_commits() {
+	let handler = OutputHandler { chain: Weak::new() };
+	let query = |n| handler.get_outputs_v2(Some(vec![String::new(); n]), None, None, None, None);
+	assert!(matches!(query(1000), Err(Error::RequestError(_))));
+	assert!(matches!(query(1001), Err(Error::Argument(_))));
 }

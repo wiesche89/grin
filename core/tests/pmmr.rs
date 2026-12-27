@@ -613,6 +613,11 @@ fn check_elements_from_pmmr_index() {
 	assert_eq!(res.1[0].0[3], 1);
 	assert_eq!(res.1[19].0[3], 20);
 
+	let capped = pmmr
+		.readonly_pmmr()
+		.elements_from_pmmr_index(1, 1000, Some(39));
+	assert_eq!(capped, res);
+
 	// middle of pack
 	let res = pmmr
 		.readonly_pmmr()

@@ -135,6 +135,7 @@ where
 	/// between `min_height` and `max_height`
 	/// The method will query the database for blocks starting at the block height `min_height`
 	/// and continue until `max_height`, skipping any blocks that aren't available.
+	/// The end height is capped at the chain head. A zero limit returns an empty list.
 	///
 	/// # Arguments
 	/// * `start_height` - starting height to lookup.
@@ -214,6 +215,8 @@ where
 
 	/// Retrieves details about specifics outputs. Supports retrieval of multiple outputs in a single request.
 	/// Support retrieval by both commitment string and block height.
+	/// At most 1,000 commitments and 1,000 blocks per request.
+	/// The inclusive block range is checked after capping the end height at the chain head.
 	///
 	/// # Arguments
 	/// * `commits` - a vector of unspent output commitments.
@@ -252,8 +255,8 @@ where
 	///
 	/// # Arguments
 	/// * `start_index` - start index in the MMR.
-	/// * `end_index` - optional index so stop in the MMR.
-	/// * `max` - max index in the MMR.
+	/// * `end_index` - optional end index, capped at the current MMR size.
+	/// * `max` - maximum number of outputs to return, capped at 10,000.
 	/// * `include_proof` - whether to include the range proof in the response.
 	///
 	/// # Returns

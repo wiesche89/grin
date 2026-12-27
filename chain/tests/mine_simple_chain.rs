@@ -88,6 +88,11 @@ fn mine_short_chain() {
 	clean_output_dir(chain_dir);
 	let chain = mine_chain(chain_dir, 4);
 	assert_eq!(chain.head().unwrap().height, 3);
+	let size = chain.head_header().unwrap().output_mmr_size;
+	let (last, highest, _) = chain
+		.unspent_outputs_by_pmmr_index(1, 10, Some(size + 1))
+		.unwrap();
+	assert_eq!((last, highest), (size, size));
 	clean_output_dir(chain_dir);
 }
 
