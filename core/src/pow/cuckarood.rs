@@ -66,7 +66,7 @@ impl PoWContext for CuckaroodContext {
 		let mut xor0: u64 = 0;
 		let mut xor1: u64 = 0;
 		let mask = u64::MAX >> (size as u64).leading_zeros(); // round size up to 2-power - 1
-														// the next two arrays form a linked list of nodes with matching bits 4..0|dir
+															  // the next two arrays form a linked list of nodes with matching bits 4..0|dir
 		let mut headu = vec![2 * size; 1 + mask as usize];
 		let mut headv = vec![2 * size; 1 + mask as usize];
 		let mut prev = vec![0usize; 2 * size];
@@ -105,12 +105,8 @@ impl PoWContext for CuckaroodContext {
 		if xor0 | xor1 != 0 {
 			return Err(Error::Verification("endpoints don't match up".to_owned()));
 		}
-		let mut n = 0;
-		let mut i = 0;
-		let mut j;
-		loop {
-			// follow cycle
-			j = i;
+		verify_cycle(size, |i| {
+			let mut j = i;
 			let mut k = if i & 1 == 0 {
 				headu[((uvs[i] << 1 | 1) & mask) as usize]
 			} else {
@@ -129,18 +125,26 @@ impl PoWContext for CuckaroodContext {
 			if j == i {
 				return Err(Error::Verification("cycle dead ends".to_owned()));
 			}
-			i = j ^ 1;
-			n += 1;
-			if i == 0 {
-				break;
+			Ok(j ^ 1)
+		})
+	}
+}
+
+fn verify_cycle(
+	size: usize,
+	mut next: impl FnMut(usize) -> Result<usize, Error>,
+) -> Result<(), Error> {
+	let mut i = 0;
+	for n in 1..=size {
+		i = next(i)?;
+		if i == 0 {
+			if n == size {
+				return Ok(());
 			}
-		}
-		if n == size {
-			Ok(())
-		} else {
-			Err(Error::Verification("cycle too short".to_owned()))
+			return Err(Error::Verification("cycle too short".to_owned()));
 		}
 	}
+	Err(Error::Verification("branch in cycle".to_owned()))
 }
 
 #[cfg(test)]
@@ -177,6 +181,13 @@ mod test {
 		0x16b4c9e5, 0x17097420, 0x1718afca, 0x187fc40c, 0x19359788, 0x1b41d3f1, 0x1bea25a7,
 		0x1d28df0f, 0x1ea6c4a0, 0x1f9bf79f, 0x1fa005c6,
 	];
+
+	#[test]
+	fn cycle_limit() {
+		let mut path = [3, 4, 7, 4].into_iter();
+		assert!(verify_cycle(4, |_| Ok(path.next().unwrap())).is_err());
+		assert_eq!(path.len(), 0);
+	}
 
 	#[test]
 	fn cuckarood19_29_vectors() {
